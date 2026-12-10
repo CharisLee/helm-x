@@ -115,13 +115,14 @@ func TestRestoreWithoutBackupFails(t *testing.T) {
 }
 
 func TestUpdateRejectsUnsupportedForm(t *testing.T) {
-	h := newTestHome(t, "[[products]]\nname = \"a\"\n")
+	const origin = "s = \"\"\"\nline\n\"\"\"\n"
+	h := newTestHome(t, origin)
 	err := h.Update(func(d *Doc) error { return nil })
 	if err == nil {
 		t.Fatal("不支持的形态应拒绝写入")
 	}
 	// 文件必须原样未动
-	if got := readFile(t, h.ConfigPath()); string(got) != "[[products]]\nname = \"a\"\n" {
+	if got := readFile(t, h.ConfigPath()); string(got) != origin {
 		t.Errorf("拒绝写入时文件被改动: %q", got)
 	}
 }

@@ -24,10 +24,13 @@ func isTopLevel(table []string) bool { return len(table) == 0 }
 
 // Get 返回值区间的原始字节（不含引号处理，调用方自行解读）。
 // 找不到返回 false。
+//
+// 数组表元素内的行（ReadOnly）一律视为"找不到"：它们没有稳定的键路径，
+// 取值语义由 TOML 的"最近定义的元素"规则决定，本包不猜。
 func (d *Doc) Get(table []string, key string) ([]byte, bool) {
 	for i := range d.lines {
 		l := &d.lines[i]
-		if l.Kind != LineKV || l.Key != key {
+		if l.Kind != LineKV || l.ReadOnly || l.Key != key {
 			continue
 		}
 		if !scopeEquals(l.Scope, table) {
@@ -62,10 +65,12 @@ func (d *Doc) Has(table []string, key string) bool {
 //
 // 返回值是否成功；键不存在时返回 ErrKeyNotFound，
 // 此时调用方应改用 InsertTopLevel（这是两件不同的事，不静默合并）。
+//
+// 数组表元素内的行（ReadOnly）不会被改写，按 ErrKeyNotFound 处理。
 func (d *Doc) SetString(table []string, key, val string) error {
 	for i := range d.lines {
 		l := &d.lines[i]
-		if l.Kind != LineKV || l.Key != key || !scopeEquals(l.Scope, table) {
+		if l.Kind != LineKV || l.ReadOnly || l.Key != key || !scopeEquals(l.Scope, table) {
 			continue
 		}
 		start, end := l.ValueRange[0], l.ValueRange[1]
@@ -85,10 +90,12 @@ func (d *Doc) SetString(table []string, key, val string) error {
 }
 
 // SetRaw 设置已存在键的值，值以原始 TOML 片段给出（如数组、数字、布尔）。
+//
+// 数组表元素内的行（ReadOnly）不会被改写，按 ErrKeyNotFound 处理。
 func (d *Doc) SetRaw(table []string, key string, rawVal []byte) error {
 	for i := range d.lines {
 		l := &d.lines[i]
-		if l.Kind != LineKV || l.Key != key || !scopeEquals(l.Scope, table) {
+		if l.Kind != LineKV || l.ReadOnly || l.Key != key || !scopeEquals(l.Scope, table) {
 			continue
 		}
 		start, end := l.ValueRange[0], l.ValueRange[1]
@@ -153,9 +160,11 @@ func (d *Doc) InsertTopLevelRaw(key string, rawVal []byte) error {
 
 // topLevelInsertPos 返回顶层插入点：跳过开头的注释与空行，
 // 但停在第一个表头之前。若文件以表头开头，则插到表头之前。
+//
+// 数组表头同样算"表头" —— 否则新键会被插进第一个数组表的元素里。
 func (d *Doc) topLevelInsertPos() int {
 	for i := range d.lines {
-		if d.lines[i].Kind == LineTable {
+		if d.lines[i].Kind == LineTable || d.lines[i].Kind == LineArrayTable {
 			return i
 		}
 	}
@@ -168,7 +177,10 @@ func (d *Doc) topLevelInsertPos() int {
 	return len(d.lines)
 }
 
-// Tables 列出文档中出现的全部表路径，按出现顺序。
+// Tables 列出文档中出现的全部**普通**表路径，按出现顺序。
+//
+// 不含 [[array of tables]]：数组表没有唯一的键路径，HasTable 因此也不会
+// 对它返回 true —— 需要改写数组表内的键时，本包一律拒绝而不是猜。
 func (d *Doc) Tables() [][]string {
 	var out [][]string
 	for i := range d.lines {
@@ -179,7 +191,7 @@ func (d *Doc) Tables() [][]string {
 	return out
 }
 
-// HasTable 判断某个表是否存在。
+// HasTable 判断某个**普通**表是否存在。数组表一律返回 false（见 Tables）。
 func (d *Doc) HasTable(table []string) bool {
 	for i := range d.lines {
 		if d.lines[i].Kind == LineTable && scopeEquals(d.lines[i].Table, table) {

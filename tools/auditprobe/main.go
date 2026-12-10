@@ -90,11 +90,26 @@ func main() {
 		fmt.Printf("首行: %q\n", strings.SplitN(string(out), "\r\n", 2)[0])
 	}
 
-	hdr("T5 [[array of tables]]")
-	if _, err := codexcfg.ParseDoc([]byte("[[plugins]]\nname = \"x\"\n")); err != nil {
-		fmt.Printf("ParseDoc -> 拒绝: %v\n", err)
+	hdr("T5 [[array of tables]]（issue #10 / #11 后应接受）")
+	raw5 := "model_provider = \"r\"\n\n[[skills.config]]\nname = \"a\"\n\n[model_providers.r]\nbase_url = \"https://up.example/v1\"\n"
+	d5, err := codexcfg.ParseDoc([]byte(raw5))
+	switch {
+	case err != nil:
+		fmt.Printf("ParseDoc -> 失败（不应发生）: %v\n", err)
+	case string(d5.Bytes()) != raw5:
+		fmt.Println("往返后字节被改动（不应发生）")
+	default:
+		fmt.Println("ParseDoc -> 接受，往返逐字节一致")
+	}
+	if err := d5.SetString([]string{"skills", "config"}, "name", "x"); err != nil {
+		fmt.Printf("数组表元素内改写 -> 拒绝（符合预期）: %v\n", err)
 	} else {
-		fmt.Println("ParseDoc -> 接受（不应发生）")
+		fmt.Println("数组表元素内改写 -> 接受（不应发生）")
+	}
+	if err := d5.SetString([]string{"model_providers", "r"}, "base_url", "http://127.0.0.1:1800/v1"); err != nil {
+		fmt.Printf("普通表改写 -> 失败（不应发生）: %v\n", err)
+	} else {
+		fmt.Println("普通表改写 -> 成功（符合预期）")
 	}
 
 	hdr("T6 行内表 { }")

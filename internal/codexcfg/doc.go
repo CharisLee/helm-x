@@ -22,11 +22,12 @@ var (
 type LineKind uint8
 
 const (
-	LineBlank   LineKind = iota // 空行或纯空白
-	LineComment                 // 以 # 开头的行（允许前导空白）
-	LineTable                   // [table] 或 [a.b.c]
-	LineKV                      // key = value
-	LineOther                   // 无法归类（如续行）—— 视为不支持
+	LineBlank      LineKind = iota // 空行或纯空白
+	LineComment                    // 以 # 开头的行（允许前导空白）
+	LineTable                      // [table] 或 [a.b.c]
+	LineArrayTable                 // [[array of tables]]
+	LineKV                         // key = value
+	LineOther                      // 无法归类（如续行）—— 视为不支持
 )
 
 // Line 是文档中的一行。
@@ -48,6 +49,14 @@ type Line struct {
 	// 该行所处的表路径（"" 表示顶层）。键行与表头行都记录，
 	// 便于判断某个键属于哪个表。
 	Scope []string
+
+	// ReadOnly 表示该行落在某个 [[array of tables]] 元素之内（含其子表）。
+	//
+	// 数组表元素没有稳定的键路径（同名键会出现在多个元素里，TOML 规定
+	// 后续引用指向"最近定义的元素"），因此这类行**只保留字节、不参与任何
+	// 点修改**：Get / SetString / SetRaw 都会跳过它们，Tables()/HasTable()
+	// 也不把数组表算作普通表。未改动的行仍然逐字节不变（INV-6）。
+	ReadOnly bool
 }
 
 // Doc 是行级文档模型。
@@ -61,8 +70,13 @@ type Doc struct {
 
 // ParseDoc 解析原始字节为行级文档。
 //
-// 检测到不支持的形态（多行字符串、[[array]]）时返回 ErrUnsupportedForm，
+// 检测到不支持的形态（多行字符串）时返回 ErrUnsupportedForm，
 // 调用方应拒绝写入而不是猜测（ADR-001）。
+//
+// [[array of tables]] **是支持的**（issue #10 / #11）：Codex 桌面版每次改技能
+// 开关、或 cc-switch 切 provider，都会把 config.toml 重写成 [[skills.config]]
+// 之类的形态，旧实现整份拒绝 → helmx 自检 FAIL、apply/守护全线失败。
+// 现在识别其结构并原样保留字节，但元素内的行标记 ReadOnly，不参与点修改。
 //
 // 多行**值**是支持的（2026-10 audit）：TOML 允许
 //
@@ -101,18 +115,47 @@ func ParseDoc(raw []byte) (*Doc, error) {
 		}
 	}
 
-	// 第二遍：填充每行的 Scope
+	// 第二遍：填充每行的 Scope，并标记落在数组表元素内的行。
+	//
+	// 数组表路径一旦出现过就**永久**留在 arrayPaths 里：TOML 规定对数组表的
+	// 引用指向"最近定义的元素"，中间即使插了无关的表头，[a.b] 仍然属于
+	// [[a]] 的元素。只看"当前是否刚进入数组表"会把这类行误判成可改写的普通表。
 	scope := []string(nil)
+	var arrayPaths [][]string
 	for i := range d.lines {
 		switch d.lines[i].Kind {
-		case LineTable:
+		case LineTable, LineArrayTable:
 			scope = d.lines[i].Table
 			d.lines[i].Scope = append([]string(nil), scope...)
+			if d.lines[i].Kind == LineArrayTable {
+				arrayPaths = append(arrayPaths, d.lines[i].Table)
+			}
 		case LineKV:
 			d.lines[i].Scope = append([]string(nil), scope...)
 		}
+		d.lines[i].ReadOnly = underAnyArray(d.lines[i].Scope, arrayPaths)
 	}
 	return d, nil
+}
+
+// underAnyArray 判断 scope 是否等于某个数组表路径，或是它的子路径。
+func underAnyArray(scope []string, arrays [][]string) bool {
+	for _, a := range arrays {
+		if len(scope) < len(a) {
+			continue
+		}
+		match := true
+		for i := range a {
+			if scope[i] != a[i] {
+				match = false
+				break
+			}
+		}
+		if match {
+			return true
+		}
+	}
+	return false
 }
 
 // nextLine 取一行（含行尾换行符）并返回剩余字节。
@@ -185,12 +228,20 @@ func classify(raw []byte) (Line, error) {
 		return ln, nil
 	}
 
-	// 不支持的形态：检测到即拒绝（ADR-001）
-	if bytes.HasPrefix(trimmed, []byte("[[")) {
-		return ln, fmt.Errorf("%w: [[array of tables]]", ErrUnsupportedForm)
-	}
+	// 多行字符串：不支持的形态，检测到即拒绝（ADR-001）
 	if bytes.Contains(body, []byte(`"""`)) || bytes.Contains(body, []byte("'''")) {
 		return ln, fmt.Errorf("%w: 多行字符串", ErrUnsupportedForm)
+	}
+
+	// [[array of tables]]：识别结构、保留字节，元素内的行在第二遍标 ReadOnly。
+	if bytes.HasPrefix(trimmed, []byte("[[")) {
+		table, ok := parseArrayTableHeader(trimmed)
+		if !ok {
+			return ln, fmt.Errorf("%w: 无法解析的数组表头 %q", ErrUnsupportedForm, trimmed)
+		}
+		ln.Kind = LineArrayTable
+		ln.Table = table
+		return ln, nil
 	}
 
 	if trimmed[0] == '[' {
@@ -248,14 +299,86 @@ func parseTableHeader(trimmed []byte) ([]string, bool) {
 		return nil, false
 	}
 	inner := trimmed[1:end]
-	// 去掉尾随注释
-	if h := bytes.IndexByte(inner, '#'); h >= 0 {
+	// 去掉尾随注释（引号内的 '#' 属于表名，不是注释）
+	if h := indexUnquotedHash(inner); h >= 0 {
 		inner = bytes.TrimRight(inner[:h], " \t")
 	}
 	if len(inner) == 0 {
 		return nil, false
 	}
 	return splitDottedKey(inner)
+}
+
+// parseArrayTableHeader 解析 [[a.b]] 或 [[a."b.c"]]（允许行尾注释）。
+//
+// 先剥掉引号之外的注释再要求行尾是 "]]" —— 否则 [[a]] # note 会被
+// 最后一个 ']' 误导成内含注释的普通表头。
+func parseArrayTableHeader(trimmed []byte) ([]string, bool) {
+	body := trimmed
+	if h := indexUnquotedHash(body); h >= 0 {
+		body = bytes.TrimRight(body[:h], " \t")
+	}
+	if len(body) < 5 || !bytes.HasPrefix(body, []byte("[[")) || !bytes.HasSuffix(body, []byte("]]")) {
+		return nil, false
+	}
+	inner := body[2 : len(body)-2]
+	if len(inner) == 0 || containsUnquotedBracket(inner) {
+		return nil, false
+	}
+	return splitDottedKey(inner)
+}
+
+// containsUnquotedBracket 判断 b 中是否存在引号之外的 '[' 或 ']'。
+//
+// 数组表头 [[a.b]] 的内层不应再有裸方括号 —— [[a]]]、[[a]] b]] 这类畸形
+// 写法必须拒绝，而不是猜一个表名（ADR-001「看不懂就拒绝」）。
+func containsUnquotedBracket(b []byte) bool {
+	inQuote := byte(0)
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		if inQuote != 0 {
+			if c == '\\' && inQuote == '"' {
+				i++
+				continue
+			}
+			if c == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			inQuote = c
+		case '[', ']':
+			return true
+		}
+	}
+	return false
+}
+
+// indexUnquotedHash 返回第一个不在引号内的 '#' 下标，没有则返回 -1。
+func indexUnquotedHash(b []byte) int {
+	inQuote := byte(0)
+	for i := 0; i < len(b); i++ {
+		c := b[i]
+		if inQuote != 0 {
+			if c == '\\' && inQuote == '"' {
+				i++
+				continue
+			}
+			if c == inQuote {
+				inQuote = 0
+			}
+			continue
+		}
+		switch c {
+		case '"', '\'':
+			inQuote = c
+		case '#':
+			return i
+		}
+	}
+	return -1
 }
 
 // splitDottedKey 按点切分，正确处理带引号的段。

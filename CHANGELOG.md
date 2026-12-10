@@ -1,5 +1,13 @@
 # 变更记录
 
+## 未发布
+
+### 修复：config.toml 含 `[[array of tables]]` 时整份配置被拒绝（#10 / #11）
+- `internal/codexcfg` 不再在解析阶段拒绝 `[[array of tables]]`。Codex 桌面版改技能开关、或 cc-switch 切 provider 都会把 `config.toml` 重写成 `[[skills.config]]` 之类形态，旧实现整份拒绝 → `helmx verify` 第 2 项必 FAIL，`apply` / 守护 / 代理启动全线失败。
+- 新增 `LineArrayTable` 与 `Line.ReadOnly`：识别结构、原样保留字节，但数组表元素内的行**不参与任何点修改**（`Get` / `SetString` / `SetRaw` 跳过，`Tables()` / `HasTable()` 不把数组表算作普通表）。理由同 ADR-001「不解析值语义」：数组表元素没有稳定的键路径（同名键出现在多个元素里，TOML 规定后续引用指向最近定义的元素），猜错会改到用户别的配置。
+- 表头解析改为引号感知（`indexUnquotedHash`），并拒绝内层仍含裸方括号的畸形数组表头（`[[a]]]`）。
+- 新增 `arraytable_test.go`（codexcfg 与 selfcheck 各一份）：解析/往返逐字节、元素只读、顶层插入停在数组表头之前、apply→remove 逐字节一致、issue #11 的 `verify` 第 2 项回归。
+
 ## v0.4.0 — 2026-12-05
 
 ### 修复：流式请求被客户端正常断开误判为上游失败（#9）

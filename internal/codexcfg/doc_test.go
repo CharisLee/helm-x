@@ -306,11 +306,14 @@ func TestEscapedQuoteInValue(t *testing.T) {
 }
 
 // 不支持的形态必须拒绝，而不是猜（ADR-001）。
+//
+// [[array of tables]] 不在此列：自 issue #10 / #11 起它是**支持**的形态，
+// 契约见 arraytable_test.go。
 func TestRejectsUnsupportedForms(t *testing.T) {
 	bad := []struct{ name, src string }{
-		{"array of tables", "[[products]]\nname = \"a\"\n"},
 		{"multiline basic", "s = \"\"\"\nline\n\"\"\"\n"},
 		{"multiline literal", "s = '''\nline\n'''\n"},
+		{"无法解析的数组表头", "[[a]]]\n"},
 	}
 	for _, c := range bad {
 		if _, err := ParseDoc([]byte(c.src)); err == nil {

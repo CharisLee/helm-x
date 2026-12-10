@@ -157,14 +157,15 @@ base_url = "https://up.example/v1"
 	}
 }
 
-// 守 ADR-001 的另一半：放宽多行**值**不等于放宽多行字符串与 array of tables。
-// 这两类仍然是"看不懂就拒绝"，绝不能因为吸收逻辑而漏过。
+// 守 ADR-001 的另一半：放宽多行**值**不等于放宽多行字符串。
+// 多行字符串仍然是"看不懂就拒绝"，绝不能因为吸收逻辑而漏过。
+//
+// [[array of tables]] 自 issue #10 / #11 起是**支持**的形态（见 arraytable_test.go），
+// 它不再是拒绝项 —— 但吸收多行值之后紧跟的数组表头仍必须被正确识别。
 func TestMultilineStillRejectsUnsupported(t *testing.T) {
 	bad := []struct{ name, src string }{
 		{"multiline basic string", "s = \"\"\"\nline\n\"\"\"\n"},
 		{"multiline literal string", "s = '''\nline\n'''\n"},
-		{"array of tables", "[[products]]\nname = \"a\"\n"},
-		{"array of tables after multiline array", "notify = [\n  \"a\",\n]\n[[products]]\n"},
 	}
 	for _, c := range bad {
 		d, err := ParseDoc([]byte(c.src))

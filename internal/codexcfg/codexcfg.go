@@ -13,6 +13,8 @@
 //	backup.go  备份链与还原：原子写、还原点、逐字节回滚
 //	probe.go   只读探测：激活 provider、relay URL、注入状态
 //
-// 明确不做：多行字符串、[[array of tables]] —— 检测到即拒绝写入并报错，
-// 而不是猜测（见 ADR-001「接受的风险」）。
+// 明确不做：多行字符串 —— 检测到即拒绝写入并报错，而不是猜测（见 ADR-001）。
+//
+// [[array of tables]] 是**支持**的（issue #10 / #11）：识别结构、原样保留字节，
+// 但元素内的行标记 ReadOnly，不参与任何点修改（见 doc.go Line.ReadOnly）。
 package codexcfg
