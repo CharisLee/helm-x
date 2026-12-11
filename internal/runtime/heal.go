@@ -1,13 +1,14 @@
 package runtime
 
 import (
-	"github.com/ADWMC/helm-x/internal/i18n"
+	"fmt"
 	"net"
 	"net/url"
 	"strings"
 	"time"
 
 	"github.com/ADWMC/helm-x/internal/codexcfg"
+	"github.com/ADWMC/helm-x/internal/i18n"
 )
 
 // healStaleProxy 处理"上次被强杀，codex 还指着一个没人监听的本地端口"。
@@ -17,10 +18,16 @@ import (
 // `http://127.0.0.1:<port>/v1`，下一次 codex 直接 ECONNREFUSED，且报错里不出现
 // "helm-x"。以前只能靠 `helmx verify` 第 7 项事后发现，现在启动时自愈。
 //
-// 判定条件（三个同时满足才动手，避免误改用户配置）：
+// 判定条件（四个同时满足才动手，避免误改用户配置）：
 //  1. 激活 provider 的 base_url 指向本机回环地址；
 //  2. 那个端口上没有任何进程在监听（800ms 内连不上）；
-//  3. 存在 base_url 还原点（否则无从还原，只能提示）。
+//  3. 存在 base_url 还原点（否则无从还原，只能提示）；
+//  4. 还原点里的地址**不是**本机回环（否则"还原"只是把死端口换成另一个死端口）。
+//
+// 第 4 条（2026-12-11 实测发现）：还原点若存的是代理自身地址（自指），
+// 旧实现会把它写回去并报 info「已还原」—— 配置表面变了，codex 依然
+// ECONNREFUSED，而日志说成功了，用户无从判断。这与 RelayURLFor 里已有的
+// 自指检查（probe.go）不一致：那边有防护，这里漏了。
 func healStaleProxy(h codexcfg.Home, logf func(level, format string, args ...any)) {
 	probe, err := h.Probe()
 	if err != nil || probe.BaseURL == "" {
@@ -37,6 +44,29 @@ func healStaleProxy(h codexcfg.Home, logf func(level, format string, args ...any
 		logf("warn", i18n.T("runtime.heal.no_listener"), probe.BaseURL)
 		return
 	}
+
+	// 还原点必须是**非回环**的真实上游。自指的还原点无法救回 codex，
+	// 动手只会制造"已修复"的假象。
+	bakRaw, berr := h.ReadProxyBak()
+	if berr != nil {
+		logf("warn", i18n.T("runtime.heal.restore_failed"), berr)
+		return
+	}
+	bakProbe, bperr := codexcfg.ParseDoc(bakRaw)
+	if bperr != nil {
+		logf("warn", i18n.T("runtime.heal.restore_failed"), bperr)
+		return
+	}
+	orig, found := bakProbe.GetString(probe.Table, "base_url")
+	if !found || orig == "" {
+		logf("warn", i18n.T("runtime.heal.restore_failed"), fmt.Errorf("还原点里没有 %s 的 base_url", probe.Name))
+		return
+	}
+	if _, _, stillLocal := localListen(orig); stillLocal {
+		logf("warn", i18n.T("runtime.heal.self_referential"), probe.BaseURL, orig)
+		return
+	}
+
 	done, rerr := h.RestoreProxy()
 	switch {
 	case rerr != nil:
