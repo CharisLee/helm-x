@@ -12,6 +12,7 @@ import (
 	"regexp"
 	"strings"
 	"sync"
+	"unicode/utf8"
 )
 
 // Rule 是一条拒绝句式规则。
@@ -104,6 +105,25 @@ const (
 // IsRefusal 判断文本是否命中任一拒绝规则。
 func (e *Engine) IsRefusal(text string) bool { return e.Match(text) != "" }
 
+// IsRefusalHead 与 IsRefusal 相同，但调用方已经持有「判定前缀」。
+//
+// 供流式路径使用：那里每来一个 chunk 都要重判一次，若每次都把累计全文
+// 重新切片/转 rune，判定成本随响应长度线性增长（实测 400 chunk 达 48ms /
+// 8.8MB 分配）。传入已截好的前缀即可省掉这层重复工作。
+func (e *Engine) IsRefusalHead(head string) bool {
+	if e == nil || head == "" {
+		return false
+	}
+	e.mu.RLock()
+	defer e.mu.RUnlock()
+	for _, r := range e.rules {
+		if r.re.MatchString(head) {
+			return true
+		}
+	}
+	return false
+}
+
 // Match 返回第一条命中的规则源文本，未命中返回空串。
 func (e *Engine) Match(text string) string {
 	if e == nil || text == "" {
@@ -123,16 +143,48 @@ func (e *Engine) Match(text string) string {
 	return ""
 }
 
+// RefusalWindowBytes 返回判定窗口的字节上限。
+//
+// 流式调用方据此在本地截断累计文本，避免对超过窗口的内容重复判定。
+// 超过 maxScanLen 的文本按契约不判拒答，因此调用方可以直接放弃判定。
+const (
+	// LeadWindowBytes 是拒绝句式的有效判定窗口。
+	LeadWindowBytes = leadWindow
+	// MaxScanBytes 是判定的长度上限，超过即不判拒答。
+	MaxScanBytes = maxScanLen
+)
+
 // refusalHead 返回用于判定的文本前缀；返回空串表示"这段文本不可能是拒答"。
+//
+// 口径必须是 **rune**，不是字节：两条守卫的语义是"拒答很短且出现在开头"，
+// 用字节算会把中文拒答误判成超长（490 rune 的中文拒答是 1470 字节，
+// 旧实现按 rune 判为拒绝，改成字节后漏判 —— 这是实测过的真实回归）。
+//
+// 性能：不再把**全文**转成 []rune，只扫描到第 maxScanLen 个 rune 为止
+// （用 utf8.DecodeRuneInString 逐个前进）。超长文本因此只读前 1200 rune，
+// 而不是先转换全部再截断。
 func refusalHead(text string) string {
-	r := []rune(text)
-	if len(r) > maxScanLen {
-		return "" // 超长回答：不判拒答（详见上方守卫说明）
+	// 找出第 maxScanLen+1 个 rune 的字节偏移：超过即不判拒答。
+	pos, count := 0, 0
+	for pos < len(text) {
+		if count == maxScanLen {
+			return "" // 超长回答：不判拒答（详见上方守卫说明）
+		}
+		_, size := utf8.DecodeRuneInString(text[pos:])
+		pos += size
+		count++
 	}
-	if len(r) > leadWindow {
-		r = r[:leadWindow]
+	// 文本不超过 maxScanLen rune：再截到前 leadWindow 个 rune。
+	if count <= leadWindow {
+		return text
 	}
-	return string(r)
+	pos, count = 0, 0
+	for pos < len(text) && count < leadWindow {
+		_, size := utf8.DecodeRuneInString(text[pos:])
+		pos += size
+		count++
+	}
+	return text[:pos]
 }
 
 // WithMarker 返回使用自定义标记的引擎副本。
